@@ -3,9 +3,11 @@ import CallPage from "../pages/CallPage";
 import PreCallPage from "../pages/PreCallPage";
 import WebRTCLabPage from "../pages/WebRTCLabPage";
 import NotFoundPage from "../pages/NotFoundPage";
+import RealtimeTestPage from "../pages/RealtimeTestPage";
 
 import CallLayout from "./layouts/CallLayout";
 import CallRouteGuard from "../features/call/components/CallRouteGuard";
+import SignalingLabPage from "@/pages/SignalingLabPage";
 
 const routes = [
   {
@@ -17,6 +19,11 @@ const routes = [
     path: "/webrtc-lab",
     element: <WebRTCLabPage />,
   },
+  {
+    path: "/realtime-test",
+    element: <RealtimeTestPage />,
+  },
+  { path: "/signaling-lab", element: <SignalingLabPage /> },
 
   {
     element: <CallLayout />,
