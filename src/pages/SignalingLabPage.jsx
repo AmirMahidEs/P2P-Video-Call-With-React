@@ -13,17 +13,23 @@ import {
 
 const SignalingLabPage = () => {
   const channelRef = useRef(null);
+  const peerRef = useRef(null);
+
   const localTracksAddedRef = useRef(false);
+  const restartInProgressRef = useRef(false);
 
   const localVideoRef = useRef(null);
   const remoteVideoRef = useRef(null);
 
-  const [roomId, setRoomId] = useState();
+  const [roomId, setRoomId] = useState(() => generateRoomId());
   const [role, setRole] = useState("offerer");
   const [status, setStatus] = useState("Not connected");
   const [error, setError] = useState(null);
   const [isConnecting, setIsConnecting] = useState(false);
+  const [isManualRestarting, setIsManualRestarting] = useState(false);
   const [remoteStream, setRemoteStream] = useState(null);
+  const [signalingLogs, setSignalingLogs] = useState([]);
+  const [remotePeers, setRemotePeers] = useState([]);
 
   const {
     cameraStream,
@@ -35,6 +41,14 @@ const SignalingLabPage = () => {
     toggleCamera,
     toggleMicrophone,
   } = useCall();
+
+  const handleSignalingLog = useCallback((entry) => {
+    setSignalingLogs((previous) => [...previous, entry].slice(-40));
+  }, []);
+
+  const handlePresenceChange = useCallback(({ peers }) => {
+    setRemotePeers(peers);
+  }, []);
 
   const onLocalIceCandidate = useCallback((candidate) => {
     const channel = channelRef.current;
@@ -53,10 +67,93 @@ const SignalingLabPage = () => {
     setRemoteStream(stream);
   }, []);
 
+  const initiateIceRestart = useCallback(async (reason = "manual") => {
+    const channel = channelRef.current;
+    const currentPeer = peerRef.current;
+
+    if (
+      !channel ||
+      !currentPeer ||
+      restartInProgressRef.current ||
+      currentPeer.signalingState !== "stable"
+    ) {
+      return false;
+    }
+
+    restartInProgressRef.current = true;
+    setIsManualRestarting(true);
+    setError(null);
+
+    try {
+      setStatus("Creating ICE restart offer...");
+
+      const offer = await currentPeer.createLocalOffer({
+        iceRestart: true,
+      });
+
+      if (!offer) {
+        throw new Error("ICE_RESTART_OFFER_CREATION_FAILED");
+      }
+
+      await sendSignalingMessage(channel, SIGNALING_EVENTS.OFFER, {
+        sdp: offer,
+        reason: "ice-restart",
+        trigger: reason,
+      });
+
+      setStatus("ICE restart offer sent. Waiting for answer...");
+      return true;
+    } catch (err) {
+      console.error("ICE Restart error:", err);
+
+      restartInProgressRef.current = false;
+      setIsManualRestarting(false);
+
+      currentPeer.completeIceRestart(false);
+
+      setError(err.message || "ICE_RESTART_FAILED");
+      setStatus("ICE restart failed.");
+
+      return false;
+    }
+  }, []);
+
+  const handleIceRestartNeeded = useCallback(
+    async ({ reason }) => {
+      const channel = channelRef.current;
+
+      if (!channel) return false;
+
+      if (role === "offerer") {
+        return initiateIceRestart(reason);
+      }
+
+      try {
+        setStatus("Connection interrupted. Requesting ICE restart...");
+
+        await sendSignalingMessage(
+          channel,
+          SIGNALING_EVENTS.ICE_RESTART_REQUEST,
+          { reason },
+        );
+
+        setStatus("ICE restart requested from Peer A.");
+        return true;
+      } catch (err) {
+        setError(err.message || "ICE_RESTART_REQUEST_FAILED");
+        return false;
+      }
+    },
+    [role, initiateIceRestart],
+  );
+
   const peer = usePeerConnection({
     onIceCandidate: onLocalIceCandidate,
     onRemoteStream,
+    onIceRestartNeeded: handleIceRestartNeeded,
   });
+
+  peerRef.current = peer;
 
   const addLocalMediaTracks = useCallback(() => {
     if (localTracksAddedRef.current) return true;
@@ -88,7 +185,13 @@ const SignalingLabPage = () => {
         throw new Error("INVALID_OFFER");
       }
 
-      setStatus("Offer received. Creating answer...");
+      const isIceRestart = payload.reason === "ice-restart";
+
+      setStatus(
+        isIceRestart
+          ? "ICE restart offer received. Creating answer..."
+          : "Offer received. Creating answer...",
+      );
 
       const answer = await peer.createAnswerFromOffer(payload.sdp);
 
@@ -98,11 +201,26 @@ const SignalingLabPage = () => {
 
       await sendSignalingMessage(channelRef.current, SIGNALING_EVENTS.ANSWER, {
         sdp: answer,
+        reason: payload.reason,
       });
 
-      setStatus("Answer sent successfully.");
+      if (isIceRestart) {
+        restartInProgressRef.current = false;
+        setIsManualRestarting(false);
+        peer.completeIceRestart(true);
+        setStatus("ICE restart answer sent successfully.");
+      } else {
+        setStatus("Answer sent successfully.");
+      }
     } catch (err) {
       setError(err.message || "OFFER_HANDLING_FAILED");
+      setStatus("Offer handling failed.");
+
+      if (payload?.reason === "ice-restart") {
+        restartInProgressRef.current = false;
+        setIsManualRestarting(false);
+        peer.completeIceRestart(false);
+      }
     }
   };
 
@@ -120,9 +238,38 @@ const SignalingLabPage = () => {
         throw new Error("REMOTE_ANSWER_FAILED");
       }
 
-      setStatus("Answer received and applied successfully.");
+      if (payload.reason === "ice-restart") {
+        restartInProgressRef.current = false;
+        setIsManualRestarting(false);
+        peer.completeIceRestart(true);
+
+        setStatus("ICE restart answer received and applied successfully.");
+      } else {
+        setStatus("Answer received and applied successfully.");
+      }
     } catch (err) {
       setError(err.message || "ANSWER_HANDLING_FAILED");
+      setStatus("Answer handling failed.");
+
+      if (payload?.reason === "ice-restart") {
+        restartInProgressRef.current = false;
+        setIsManualRestarting(false);
+        peer.completeIceRestart(false);
+      }
+    }
+  };
+
+  const handleIceRestartRequest = async (payload) => {
+    if (role !== "offerer") return;
+
+    setStatus("Peer B requested an ICE restart.");
+
+    const success = await initiateIceRestart(
+      payload?.reason || "remote-peer-request",
+    );
+
+    if (!success) {
+      setError("ICE_RESTART_REQUEST_COULD_NOT_BE_HANDLED");
     }
   };
 
@@ -142,12 +289,15 @@ const SignalingLabPage = () => {
   };
 
   const connect = async () => {
-    if (!roomId.trim() || isConnecting || channelRef.current) return;
+    if (!roomId?.trim() || isConnecting || channelRef.current) return;
 
     setIsConnecting(true);
     setError(null);
     setRemoteStream(null);
+    setRemotePeers([]);
+    setSignalingLogs([]);
     localTracksAddedRef.current = false;
+    restartInProgressRef.current = false;
 
     try {
       setStatus("Initializing camera and microphone...");
@@ -176,12 +326,24 @@ const SignalingLabPage = () => {
       setStatus("Connecting to signaling room...");
 
       const channel = await connectToSignalingRoom(roomId.trim(), {
+        role,
+
         onOffer: handleOffer,
         onAnswer: handleAnswer,
         onIceCandidate: handleRemoteIceCandidate,
-        onStatus: (channelStatus) => {
+        onIceRestartRequest: handleIceRestartRequest,
+
+        onPresenceChange: handlePresenceChange,
+
+        onLog: handleSignalingLog,
+
+        onStatus: (channelStatus, channelError) => {
           if (channelStatus === "SUBSCRIBED") {
             setStatus("Connected to signaling room.");
+          }
+
+          if (channelError) {
+            setError(channelError.message || "SIGNALING_ERROR");
           }
         },
       });
@@ -219,10 +381,19 @@ const SignalingLabPage = () => {
       }
 
       peer.releasePeerConnection();
+
       localTracksAddedRef.current = false;
+      restartInProgressRef.current = false;
+
+      setRemotePeers([]);
     } finally {
       setIsConnecting(false);
     }
+  };
+
+  const restartIceManually = async () => {
+    if (role !== "offerer") return;
+    await initiateIceRestart("manual");
   };
 
   const disconnect = async () => {
@@ -236,7 +407,11 @@ const SignalingLabPage = () => {
     peer.releasePeerConnection();
 
     localTracksAddedRef.current = false;
+    restartInProgressRef.current = false;
+
     setRemoteStream(null);
+    setRemotePeers([]);
+    setIsManualRestarting(false);
     setStatus("Disconnected.");
     setError(null);
   };
@@ -348,11 +523,64 @@ const SignalingLabPage = () => {
 
             <button
               onClick={disconnect}
-              disabled={!channelRef.current && peer.connectionState !== "new"}
+              disabled={!channelRef.current}
               className="rounded-lg bg-red-600 px-5 py-3 font-medium disabled:opacity-40"
             >
               Disconnect
             </button>
+
+            {role === "offerer" && (
+              <button
+                onClick={restartIceManually}
+                disabled={
+                  !channelRef.current ||
+                  isConnecting ||
+                  isManualRestarting ||
+                  peer.signalingState !== "stable"
+                }
+                className="rounded-lg bg-amber-600 px-5 py-3 font-medium disabled:opacity-40"
+              >
+                {isManualRestarting
+                  ? "Restarting ICE..."
+                  : "Manual ICE Restart"}
+              </button>
+            )}
+          </div>
+        </section>
+
+        {/* Presence Status */}
+        <section className="mt-5 rounded-xl border border-slate-700 bg-slate-900 p-5">
+          <h2 className="mb-3 font-bold">Room Presence</h2>
+
+          <div className="flex items-center gap-2 text-sm">
+            <span className="h-2.5 w-2.5 rounded-full bg-emerald-500" />
+            <span className="text-slate-300">
+              You:{" "}
+              {role === "offerer" ? "Peer A (Offerer)" : "Peer B (Answerer)"}
+            </span>
+          </div>
+
+          <div className="mt-3 space-y-2">
+            {remotePeers.length === 0 ? (
+              <p className="text-sm text-slate-400">
+                No remote peer detected in this room.
+              </p>
+            ) : (
+              remotePeers.map((remotePeer) => (
+                <div
+                  key={remotePeer.peerId}
+                  className="flex items-center gap-2 text-sm"
+                >
+                  <span className="h-2.5 w-2.5 rounded-full bg-emerald-500" />
+                  <span className="text-slate-300">
+                    {remotePeer.role === "offerer"
+                      ? "Peer A (Offerer)"
+                      : "Peer B (Answerer)"}
+                  </span>
+                  <span className="text-xs text-slate-500">Online</span>
+                </div>
+              ))
+            )}
           </div>
         </section>
 
@@ -426,6 +654,8 @@ const SignalingLabPage = () => {
             <p>Local Video: {cameraStream ? "Available" : "Unavailable"}</p>
             <p>Local Audio: {microphoneStream ? "Available" : "Unavailable"}</p>
             <p>Remote Stream: {remoteStream ? "Received" : "Not received"}</p>
+            <p>ICE Restart Attempts: {peer.iceRestartAttempts}</p>
+            <p>ICE Restarting: {peer.isRestartingIce ? "Yes" : "No"}</p>
           </div>
 
           {peer.error && (
@@ -445,6 +675,45 @@ const SignalingLabPage = () => {
               Signaling Error: {error}
             </p>
           )}
+        </section>
+
+        <section className="mt-5 rounded-xl border border-slate-700 bg-slate-900 p-5">
+          <div className="mb-3 flex items-center justify-between">
+            <h2 className="font-bold">Signaling Logs</h2>
+
+            <button
+              type="button"
+              onClick={() => setSignalingLogs([])}
+              className="rounded-lg bg-slate-700 px-3 py-1.5 text-xs"
+            >
+              Clear
+            </button>
+          </div>
+
+          <div className="max-h-80 space-y-2 overflow-y-auto">
+            {signalingLogs.length === 0 ? (
+              <p className="text-sm text-slate-500">No signaling logs yet.</p>
+            ) : (
+              signalingLogs.map((entry) => (
+                <div
+                  key={entry.id}
+                  className="border-b border-slate-800 pb-2 text-xs"
+                >
+                  <span className="mr-2 text-slate-500">{entry.time}</span>
+
+                  <span
+                    className={
+                      entry.level === "error"
+                        ? "text-red-400"
+                        : "text-emerald-400"
+                    }
+                  >
+                    {entry.message}
+                  </span>
+                </div>
+              ))
+            )}
+          </div>
         </section>
       </div>
     </main>

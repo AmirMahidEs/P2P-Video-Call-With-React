@@ -7,11 +7,11 @@ import {
 
 const DISCONNECT_TIMEOUT_MS = 15000;
 const DEFAULT_MAX_ICE_RESTART_ATTEMPTS = 3;
-const ICE_RESTART_BACKOFF_MS = 2000;
 
 const usePeerConnection = ({
   onIceCandidate,
   onRemoteStream,
+  onIceRestartNeeded,
   maxIceRestartAttempts = DEFAULT_MAX_ICE_RESTART_ATTEMPTS,
 } = {}) => {
   const peerConnectionRef = useRef(null);
@@ -19,8 +19,9 @@ const usePeerConnection = ({
   const localMediaStreamRef = useRef(null);
 
   const disconnectTimerRef = useRef(null);
-  const iceRestartTimerRef = useRef(null);
   const iceRestartAttemptsRef = useRef(0);
+  const iceRestartInProgressRef = useRef(false);
+  const automaticRestartRequestedRef = useRef(false);
 
   const pendingCandidatesRef = useRef([]);
   const hasRemoteDescriptionRef = useRef(false);
@@ -45,19 +46,26 @@ const usePeerConnection = ({
     }
   }, []);
 
-  const clearIceRestartTimer = useCallback(() => {
-    if (iceRestartTimerRef.current !== null) {
-      clearTimeout(iceRestartTimerRef.current);
-      iceRestartTimerRef.current = null;
-    }
-  }, []);
-
   const resetIceRestartState = useCallback(() => {
-    clearIceRestartTimer();
     iceRestartAttemptsRef.current = 0;
+    iceRestartInProgressRef.current = false;
+    automaticRestartRequestedRef.current = false;
+
     setIceRestartAttempts(0);
     setIsRestartingIce(false);
-  }, [clearIceRestartTimer]);
+  }, []);
+
+  const completeIceRestart = useCallback((success = true) => {
+    iceRestartInProgressRef.current = false;
+    setIsRestartingIce(false);
+
+    if (success) {
+      automaticRestartRequestedRef.current = false;
+      iceRestartAttemptsRef.current = 0;
+      setIceRestartAttempts(0);
+      setConnectionError(null);
+    }
+  }, []);
 
   const setupDataChannel = useCallback((dataChannel) => {
     dataChannelRef.current = dataChannel;
@@ -98,59 +106,63 @@ const usePeerConnection = ({
     return dataChannel;
   }, []);
 
-  const attemptIceRestart = useCallback(() => {
-    const peerConnection = peerConnectionRef.current;
-    if (!peerConnection) return;
+  const requestIceRestart = useCallback(
+    async (reason = "ice-connection-failed") => {
+      const peerConnection = peerConnectionRef.current;
 
-    if (iceRestartAttemptsRef.current >= maxIceRestartAttempts) {
-      setIsRestartingIce(false);
-      setConnectionError("ICE_RESTART_EXHAUSTED");
-      return;
-    }
-
-    const attemptNumber = iceRestartAttemptsRef.current + 1;
-    const delay = ICE_RESTART_BACKOFF_MS * 2 ** (attemptNumber - 1);
-
-    setIsRestartingIce(true);
-
-    iceRestartTimerRef.current = setTimeout(() => {
-      iceRestartTimerRef.current = null;
-
-      if (peerConnectionRef.current !== peerConnection) return;
-
-      const currentState = peerConnection.connectionState;
-
-      if (currentState === "connected" || currentState === "closed") {
-        setIsRestartingIce(false);
-        return;
+      if (!peerConnection || peerConnection.connectionState === "closed") {
+        return false;
       }
+
+      if (iceRestartInProgressRef.current) return false;
+
+      if (iceRestartAttemptsRef.current >= maxIceRestartAttempts) {
+        setIsRestartingIce(false);
+        setConnectionError("ICE_RESTART_EXHAUSTED");
+        return false;
+      }
+
+      if (typeof onIceRestartNeeded !== "function") {
+        setConnectionError("ICE_RESTART_HANDLER_NOT_AVAILABLE");
+        return false;
+      }
+
+      iceRestartInProgressRef.current = true;
+      automaticRestartRequestedRef.current = true;
+
+      const attemptNumber = iceRestartAttemptsRef.current + 1;
+
+      iceRestartAttemptsRef.current = attemptNumber;
+      setIceRestartAttempts(attemptNumber);
+      setIsRestartingIce(true);
+      setConnectionError(null);
 
       try {
-        peerConnection.restartIce();
-        iceRestartAttemptsRef.current = attemptNumber;
-        setIceRestartAttempts(attemptNumber);
+        const success = await onIceRestartNeeded({
+          reason,
+          attempt: attemptNumber,
+        });
+
+        if (!success) {
+          completeIceRestart(false);
+          setConnectionError("ICE_RESTART_REQUEST_FAILED");
+          return false;
+        }
+
+        return true;
       } catch (err) {
+        completeIceRestart(false);
         setError(err.message || "ICE_RESTART_FAILED");
-        setIsRestartingIce(false);
+        setConnectionError("ICE_RESTART_REQUEST_FAILED");
+        return false;
       }
-    }, delay);
-  }, [maxIceRestartAttempts]);
+    },
+    [maxIceRestartAttempts, onIceRestartNeeded, completeIceRestart],
+  );
 
-  const restartConnection = useCallback(() => {
-    const peerConnection = peerConnectionRef.current;
-    if (!peerConnection) return false;
-
-    clearIceRestartTimer();
-
-    try {
-      peerConnection.restartIce();
-      setConnectionError(null);
-      return true;
-    } catch (err) {
-      setError(err.message || "ICE_RESTART_FAILED");
-      return false;
-    }
-  }, [clearIceRestartTimer]);
+  const restartConnection = useCallback(async () => {
+    return requestIceRestart("manual");
+  }, [requestIceRestart]);
 
   const initializePeerConnection = useCallback(
     (configuration) => {
@@ -194,18 +206,19 @@ const usePeerConnection = ({
           if (state === "failed") {
             clearDisconnectTimer();
             setConnectionError("ICE_CONNECTION_FAILED");
-            attemptIceRestart();
+            requestIceRestart("connection-failed");
           }
 
           if (state === "connected") {
             clearDisconnectTimer();
-            setConnectionError(null);
-            resetIceRestartState();
+
+            if (!iceRestartInProgressRef.current) {
+              setConnectionError(null);
+            }
           }
 
           if (state === "closed") {
             clearDisconnectTimer();
-            clearIceRestartTimer();
           }
         };
 
@@ -224,7 +237,8 @@ const usePeerConnection = ({
 
                 if (peerConnection.iceConnectionState === "disconnected") {
                   setConnectionError("ICE_CONNECTION_DISCONNECTED_TIMEOUT");
-                  attemptIceRestart();
+
+                  requestIceRestart("disconnected-timeout");
                 }
               }, DISCONNECT_TIMEOUT_MS);
             }
@@ -232,19 +246,20 @@ const usePeerConnection = ({
 
           if (state === "connected" || state === "completed") {
             clearDisconnectTimer();
-            setConnectionError(null);
-            resetIceRestartState();
+
+            if (!iceRestartInProgressRef.current) {
+              setConnectionError(null);
+            }
           }
 
           if (state === "failed") {
             clearDisconnectTimer();
             setConnectionError("ICE_CONNECTION_FAILED");
-            attemptIceRestart();
+            requestIceRestart("ice-failed");
           }
 
           if (state === "closed") {
             clearDisconnectTimer();
-            clearIceRestartTimer();
           }
         };
 
@@ -300,9 +315,8 @@ const usePeerConnection = ({
     [
       setupDataChannel,
       clearDisconnectTimer,
-      clearIceRestartTimer,
       resetIceRestartState,
-      attemptIceRestart,
+      requestIceRestart,
       onIceCandidate,
       onRemoteStream,
     ],
@@ -327,6 +341,7 @@ const usePeerConnection = ({
 
       try {
         const dataChannel = peerConnection.createDataChannel(label, options);
+
         return setupDataChannel(dataChannel);
       } catch (err) {
         setError(err.message || "DATA_CHANNEL_CREATION_FAILED");
@@ -554,7 +569,6 @@ const usePeerConnection = ({
 
   const cleanupPeerConnection = useCallback(() => {
     clearDisconnectTimer();
-    clearIceRestartTimer();
 
     const peerConnection = peerConnectionRef.current;
     const dataChannel = dataChannelRef.current;
@@ -588,7 +602,10 @@ const usePeerConnection = ({
     localMediaStreamRef.current = null;
     pendingCandidatesRef.current = [];
     hasRemoteDescriptionRef.current = false;
-  }, [clearDisconnectTimer, clearIceRestartTimer]);
+
+    iceRestartInProgressRef.current = false;
+    automaticRestartRequestedRef.current = false;
+  }, [clearDisconnectTimer]);
 
   const releasePeerConnection = useCallback(() => {
     cleanupPeerConnection();
@@ -636,6 +653,8 @@ const usePeerConnection = ({
     addRemoteIceCandidate,
     addRemoteIceCandidates,
     restartConnection,
+    requestIceRestart,
+    completeIceRestart,
   };
 };
 
