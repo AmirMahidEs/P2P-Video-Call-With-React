@@ -6,6 +6,7 @@ export const SIGNALING_EVENTS = {
   ICE_CANDIDATE: "ice-candidate",
   ICE_RESTART_REQUEST: "ice-restart-request",
   HANGUP: "hangup",
+  ACK: "message-ack",
 };
 
 const CHANNEL_PREFIX = "call:";
@@ -21,7 +22,6 @@ const log = (callbacks, message, level = "info") => {
 
 const getPresenceList = (channel) => {
   const presenceState = channel.presenceState();
-
   return Object.values(presenceState).flat();
 };
 
@@ -74,6 +74,7 @@ export const connectToSignalingRoom = (roomId, callbacks = {}) => {
     [SIGNALING_EVENTS.ICE_CANDIDATE]: callbacks.onIceCandidate,
     [SIGNALING_EVENTS.ICE_RESTART_REQUEST]: callbacks.onIceRestartRequest,
     [SIGNALING_EVENTS.HANGUP]: callbacks.onHangup,
+    [SIGNALING_EVENTS.ACK]: callbacks.onAck,
   };
 
   Object.entries(eventHandlers).forEach(([event, handler]) => {
@@ -84,6 +85,9 @@ export const connectToSignalingRoom = (roomId, callbacks = {}) => {
 
       if (payload?.reason) details.push(`reason: ${payload.reason}`);
       if (payload?.trigger) details.push(`trigger: ${payload.trigger}`);
+      if (payload?.messageId) {
+        details.push(`messageId: ${payload.messageId}`);
+      }
 
       log(
         callbacks,
@@ -102,7 +106,6 @@ export const connectToSignalingRoom = (roomId, callbacks = {}) => {
     });
   });
 
-  // Presence events
   channel
     .on("presence", { event: "sync" }, () => {
       notifyPresenceChange(channel, callbacks, peerId, "sync");
@@ -193,6 +196,5 @@ export const sendSignalingMessage = async (channel, event, payload) => {
 
 export const disconnectFromSignalingRoom = async (channel) => {
   if (!channel) return;
-
   return supabase.removeChannel(channel);
 };
